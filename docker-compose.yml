@@ -1,0 +1,133 @@
+# 巡检明细导出：FastAPI + PostgreSQL 16 主库 + 流复制备库（演示/自测一体）。
+# 快速开始：
+#   docker compose up -d --build
+#   curl -i 'http://localhost:8000/api/v1/inspections/export?device_id=DEV-1001&date=2026-12-03'
+#   docker compose exec -T app python scripts/demo_conflict.py
+# 所有变量均有默认值；如需覆盖可复制 .env.example 为 .env。
+name: inspection-export-demo
+
+x-db-common: &db-common
+  POSTGRES_USER: ${POSTGRES_USER:-inspection}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inspection_pw}
+  POSTGRES_DB: ${POSTGRES_DB:-inspection}
+
+services:
+  pg-primary:
+    image: postgres:16-bookworm
+    container_name: ie-pg-primary
+    restart: unless-stopped
+    environment:
+      <<: *db-common
+      # 供 sql/00_init_replication.sql 与备库引导脚本使用（默认值须与 SQL 一致）。
+      REPLICATION_USER: ${REPLICATION_USER:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_pw}
+    ports:
+      - "${PRIMARY_PORT:-15432}:5432"
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - ./sql/00_init_replication.sql:/docker-entrypoint-initdb.d/00_init_replication.sql:ro
+      - ./sql/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./sql/02_seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+      - ./docker/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      - -c
+      - listen_addresses=*
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-inspection} -d ${POSTGRES_DB:-inspection}"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+    networks:
+      - ie-net
+
+  pg-replica:
+    image: postgres:16-bookworm
+    container_name: ie-pg-replica
+    restart: unless-stopped
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      <<: *db-common
+      PRIMARY_HOST: pg-primary
+      PRIMARY_PORT: "5432"
+      REPLICATION_USER: ${REPLICATION_USER:-replicator}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator_pw}
+      REPLICATION_SLOT: ${REPLICATION_SLOT:-ie_replica_slot}
+      # 演示默认 0ms：回放一遇到快照冲突立即取消冲突查询，冲突可稳定复现。
+      # 生产建议调大（如 30s）或开启 hot_standby_feedback。
+      MAX_STANDBY_STREAMING_DELAY: ${MAX_STANDBY_STREAMING_DELAY:-0}
+    entrypoint: ["/usr/bin/env", "bash", "/usr/local/bin/replica-entrypoint.sh"]
+    volumes:
+      - pg-replica-data:/var/lib/postgresql/data
+      - ./docker/postgres/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+      - ./docker/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    ports:
+      - "${REPLICA_PORT:-15433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-inspection} -d ${POSTGRES_DB:-inspection}"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 45s
+    networks:
+      - ie-net
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: inspection-export-app:1.0
+    container_name: ie-export-app
+    restart: unless-stopped
+    depends_on:
+      pg-replica:
+        condition: service_healthy
+    environment:
+      # 正常取数路径：只连备库。
+      EXPORT_DB_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-replica:5432/${POSTGRES_DB:-inspection}?connect_timeout=5"
+      EXPORT_SOURCE_ROLE: replica
+      EXPORT_SOURCE_LABEL: pg-replica
+      EXPORT_TOTAL_TIMEOUT_SECONDS: ${EXPORT_TOTAL_TIMEOUT_SECONDS:-30}
+      EXPORT_ATTEMPT_TIMEOUT_SECONDS: ${EXPORT_ATTEMPT_TIMEOUT_SECONDS:-15}
+      EXPORT_MAX_RETRIES: ${EXPORT_MAX_RETRIES:-2}
+      EXPORT_RETRY_BACKOFF_BASE_SECONDS: ${EXPORT_RETRY_BACKOFF_BASE_SECONDS:-0.2}
+      EXPORT_REQUIRE_REPLICA: "1"
+      EXPORT_APP_NAME: ie-export-api
+      # 以下三个变量供 scripts/demo_conflict.py 在 app 容器内编排真实冲突。
+      API_BASE_URL: http://127.0.0.1:8000
+      PRIMARY_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-primary:5432/${POSTGRES_DB:-inspection}"
+      REPLICA_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-replica:5432/${POSTGRES_DB:-inspection}"
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).status == 200 else 1)"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 25s
+    networks:
+      - ie-net
+
+volumes:
+  pg-primary-data:
+    name: ie-pg-primary-data
+  pg-replica-data:
+    name: ie-pg-replica-data
+
+networks:
+  ie-net:
+    driver: bridge
+    name: inspection-export-net

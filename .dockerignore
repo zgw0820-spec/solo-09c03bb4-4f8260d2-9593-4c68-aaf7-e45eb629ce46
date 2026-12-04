@@ -1,0 +1,12 @@
+# 版本控制 / 缓存 / 本地运行产物不进入构建上下文
+.git
+.gitignore
+.dockerignore
+**__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.log
+/tmp/
+/data/
