@@ -47,6 +47,20 @@ class Settings:
     require_replica: bool
     #: 数据库连接 application_name，便于在 pg_stat_activity 中识别/配合演示。
     app_name: str
+    #: 诊断 API 获取“主库起始已落盘 WAL 位置”所用的主库连接串（只读一条状态查询）。
+    diag_primary_dsn: str = "postgresql://inspection:inspection_pw@pg-primary:5432/inspection"
+    #: 诊断目标位置所在主库的展示标识（响应里回显，便于值班员核对）。
+    diag_primary_label: str = "pg-primary"
+    #: 单次诊断的默认总时限（秒）；每次诊断独立计算 deadline，重连不重置。
+    diag_timeout_seconds: float = 10.0
+    #: 诊断允许通过 ?timeout= 传入的总时限上限（秒），防止长轮询占用线程。
+    diag_max_timeout_seconds: float = 60.0
+    #: 备库取样轮询间隔（秒）。
+    diag_poll_interval_seconds: float = 0.25
+    #: 诊断取样连接的 connect_timeout（秒，libpq 取整秒）。
+    diag_connect_timeout_seconds: float = 3.0
+    #: 单次取样语句的 statement_timeout 上限（毫秒）；实际取剩余总预算。
+    diag_sample_statement_timeout_ms: int = 2000
 
 
 def load_settings() -> Settings:
@@ -63,4 +77,16 @@ def load_settings() -> Settings:
         retry_backoff_base_seconds=_env_float("EXPORT_RETRY_BACKOFF_BASE_SECONDS", 0.2),
         require_replica=_env_bool("EXPORT_REQUIRE_REPLICA", True),
         app_name=os.environ.get("EXPORT_APP_NAME", "ie-export-api"),
+        diag_primary_dsn=os.environ.get(
+            "DIAG_PRIMARY_DSN",
+            "postgresql://inspection:inspection_pw@pg-primary:5432/inspection",
+        ),
+        diag_primary_label=os.environ.get("DIAG_PRIMARY_LABEL", "pg-primary"),
+        diag_timeout_seconds=_env_float("DIAG_TIMEOUT_SECONDS", 10.0),
+        diag_max_timeout_seconds=_env_float("DIAG_MAX_TIMEOUT_SECONDS", 60.0),
+        diag_poll_interval_seconds=_env_float("DIAG_POLL_INTERVAL_SECONDS", 0.25),
+        diag_connect_timeout_seconds=_env_float("DIAG_CONNECT_TIMEOUT_SECONDS", 3.0),
+        diag_sample_statement_timeout_ms=_env_int(
+            "DIAG_SAMPLE_STATEMENT_TIMEOUT_MS", 2000
+        ),
     )

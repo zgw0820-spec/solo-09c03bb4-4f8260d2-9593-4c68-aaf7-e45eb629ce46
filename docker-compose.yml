@@ -106,7 +106,14 @@ services:
       EXPORT_RETRY_BACKOFF_BASE_SECONDS: ${EXPORT_RETRY_BACKOFF_BASE_SECONDS:-0.2}
       EXPORT_REQUIRE_REPLICA: "1"
       EXPORT_APP_NAME: ie-export-api
-      # 以下三个变量供 scripts/demo_conflict.py 在 app 容器内编排真实冲突。
+      # WAL 复制诊断 API（GET /api/v1/diagnostics/replication）专用：
+      # 只在每次诊断开始时向主库读一次 pg_current_wal_flush_lsn() 作为固定目标。
+      DIAG_PRIMARY_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-primary:5432/${POSTGRES_DB:-inspection}?connect_timeout=5"
+      DIAG_PRIMARY_LABEL: pg-primary
+      DIAG_TIMEOUT_SECONDS: ${DIAG_TIMEOUT_SECONDS:-10}
+      DIAG_MAX_TIMEOUT_SECONDS: ${DIAG_MAX_TIMEOUT_SECONDS:-60}
+      DIAG_POLL_INTERVAL_SECONDS: ${DIAG_POLL_INTERVAL_SECONDS:-0.25}
+      # 以下两个变量供 scripts/demo_conflict.py 在 app 容器内编排真实冲突。
       API_BASE_URL: http://127.0.0.1:8000
       PRIMARY_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-primary:5432/${POSTGRES_DB:-inspection}"
       REPLICA_DSN: "postgresql://${POSTGRES_USER:-inspection}:${POSTGRES_PASSWORD:-inspection_pw}@pg-replica:5432/${POSTGRES_DB:-inspection}"

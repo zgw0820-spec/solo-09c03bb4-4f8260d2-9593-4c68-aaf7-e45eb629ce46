@@ -15,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from .config import load_settings
+from .diagnose import DiagnosticError, diagnose_replication
 from .errors import ExportError
 from .export import export_inspection_csv
 
@@ -30,8 +31,10 @@ app = FastAPI(
         "值班员按设备号 + 日期导出巡检明细。正常从 PostgreSQL 16 流复制备库取数；"
         "仅当查询被备库 WAL 回放取消时，在请求总时限内重跑。"
         "成功返回单个快照下的完整 CSV（含取数库与重试次数标记）；失败返回 JSON 错误。"
+        "另提供只读的 WAL 复制延迟诊断接口 /api/v1/diagnostics/replication，"
+        "区分 WAL 未到备库磁盘与已到未回放。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 settings = load_settings()
@@ -60,6 +63,22 @@ async def export_error_handler(_request: Request, exc: ExportError) -> JSONRespo
     )
 
 
+@app.exception_handler(DiagnosticError)
+async def diagnostic_error_handler(
+    _request: Request, exc: DiagnosticError
+) -> JSONResponse:
+    logger.warning(
+        "diagnostic request failed to start: code=%s status=%s msg=%s",
+        exc.code,
+        exc.status_code,
+        exc.message,
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(
     _request: Request, exc: RequestValidationError
@@ -83,6 +102,9 @@ def root() -> dict:
         "version": app.version,
         "endpoints": {
             "export": "/api/v1/inspections/export?device_id=<设备号>&date=YYYY-MM-DD",
+            "diagnose_replication": (
+                "/api/v1/diagnostics/replication?timeout=<秒>&interval=<秒>"
+            ),
             "health": "/healthz",
             "docs": "/docs",
         },
@@ -174,4 +196,57 @@ def export_inspections(
         content=result.csv_bytes,
         media_type="text/csv; charset=utf-8",
         headers=headers,
+    )
+
+
+@app.get("/api/v1/diagnostics/replication", tags=["diagnostics"])
+def diagnose_replication_endpoint(
+    timeout: float | None = Query(
+        None,
+        ge=0.1,
+        le=settings.diag_max_timeout_seconds,
+        description=(
+            "本次诊断总时限（秒），默认 DIAG_TIMEOUT_SECONDS（10），"
+            f"上限 DIAG_MAX_TIMEOUT_SECONDS（{settings.diag_max_timeout_seconds:g}）。"
+            "每次请求独立计时，断线重连不重置。"
+        ),
+    ),
+    interval: float | None = Query(
+        None,
+        ge=0.02,
+        le=10.0,
+        description="备库取样间隔（秒），默认 DIAG_POLL_INTERVAL_SECONDS（0.25）。",
+    ),
+) -> JSONResponse:
+    """诊断“主库已提交但备库导出看不到”的 WAL 复制延迟。
+
+    流程：开始时向主库取一次 ``pg_current_wal_flush_lsn()`` 作为**固定目标**
+    （后续写入不抬高目标），然后轮询现有备库的 ``pg_last_wal_receive_lsn()``
+    （落盘）与 ``pg_last_wal_replay_lsn()``（回放），分别记录首次确认到达
+    目标的耗时；回放确认即返回。到期未确认则按末次取样给出
+    ``received_not_replayed`` / ``not_received`` / ``undetermined`` 结论。
+
+    全程只读状态函数，不写库、不影响导出。HTTP 状态恒为 200（诊断完成并给出
+    结论）；仅当无法取得主库目标或观察对象不是备库时返回 503 JSON 错误。
+    """
+    logger.info(
+        "diagnosis requested: timeout=%s interval=%s replica=%s primary=%s",
+        timeout,
+        interval,
+        settings.source_label,
+        settings.diag_primary_label,
+    )
+    result = diagnose_replication(
+        settings=settings,
+        timeout_seconds=timeout,
+        poll_interval_seconds=interval,
+    )
+    return JSONResponse(
+        status_code=200,
+        content=result.to_dict(),
+        headers={
+            "X-Diagnosis-Status": result.status,
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+        },
     )
